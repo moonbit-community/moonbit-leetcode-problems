@@ -149,11 +149,11 @@ async fn LeetCodeSubmitter::make_request(
 ///|
 fn LeetCodeSubmitter::get_csrf_token(self : LeetCodeSubmitter) -> String? {
   match self.cookies.get("csrftoken") {
-    Some(token) => {
+    Some(token) if !token.is_empty() => {
       self.default_headers[@http.CaseInsensitiveString("X-CSRFToken")] = token
       Some(token)
     }
-    None => None
+    _ => None
   }
 }
 
@@ -474,6 +474,7 @@ async fn compile_mbt_to_js(
     stdin=Inherit,
     stdout=Inherit,
     stderr=Inherit,
+    accepted_exit_code=code => code == 0,
   )
   let build_js = "\{tmp_dir}/_build/js/release/build/index.js"
   let legacy_js = "\{tmp_dir}/target/js/release/build/index.js"

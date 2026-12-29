@@ -1,0 +1,402 @@
+----
+import {
+  "moonbitlang/core/argparse",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+// Script to merge problem files into a single .mbt.md file.
+//
+// Usage:
+//   moon run tools/merge.mbtx -- <directory>
+//   moon run tools/merge.mbtx -- --verify <directory>
+//   moon run tools/merge.mbtx -- --verify --commit <directory>
+
+///|
+fn parse_type(ty : StringView) -> String {
+  if ty.is_empty() {
+    return ""
+  }
+  if ty.strip_suffix("[]") is Some(inner) {
+    return "Array[\{parse_type(inner)}]"
+  }
+  if ty.strip_prefix("list<") is Some(rest) &&
+    rest.strip_suffix(">") is Some(inner) {
+    return "Array[\{parse_type(inner)}]"
+  }
+  match ty {
+    "void" => "Unit"
+    "boolean" => "Bool"
+    "integer" => "Int"
+    "long" => "Int64"
+    "float" => "Float"
+    "double" => "Double"
+    "character" => "Char"
+    "string" => "String"
+    _ => {
+      let s = ty.to_owned()
+      if s.get_char(0) is Some(c) && c.is_ascii_uppercase() {
+        s + "?"
+      } else {
+        s
+      }
+    }
+  }
+}
+
+///|
+fn camel_to_snake(camel : String) -> String {
+  let chars = camel.to_array()
+  let out = StringBuilder()
+  for i = 0; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if i > 0 && c.is_ascii_uppercase() {
+      let prev = chars[i - 1]
+      let prev_lower = prev.is_ascii_lowercase()
+      let acronym_boundary = prev.is_ascii_uppercase() &&
+        i + 1 < chars.length() &&
+        chars[i + 1].is_ascii_lowercase()
+      if prev_lower || acronym_boundary {
+        out.write_char('_')
+      }
+    }
+    out.write_char(c.to_ascii_lowercase())
+  }
+  out.to_string()
+}
+
+///|
+fn parse_problem_dir_name(base_name : StringView) -> (String, String)? {
+  let chars = base_name.to_array()
+  if chars.length() < 6 {
+    return None
+  }
+  for i = 0; i < 4; i = i + 1 {
+    if !chars[i].is_ascii_digit() {
+      return None
+    }
+  }
+  if chars[4] != '-' {
+    return None
+  }
+  let num = base_name.clamped_view(start=0, end=4).to_owned()
+  let slug = base_name.clamped_view(start=5).to_owned()
+  if slug.is_empty() {
+    None
+  } else {
+    Some((num, slug))
+  }
+}
+
+///|
+async fn extract_function_signature(title_slug : String) -> String {
+  let url = "https://leetcode.cn/graphql/"
+  let query =
+    #|
+    #|    query questionDetail($titleSlug: String!) {
+    #|        question(titleSlug: $titleSlug) {
+    #|            titleSlug questionId questionFrontendId metaData
+    #|        }
+    #|    }
+    #|    
+  let data : Json = {
+    "operationName": "questionDetail",
+    "query": query,
+    "variables": { "titleSlug": title_slug },
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("Content-Type"), "application/json"),
+    (@http.CaseInsensitiveString("User-Agent"), "Mozilla/5.0"),
+  ])
+  let (resp, body) = @http.post_json(url, data, headers~)
+  guard resp.code == 200 else {
+    fail("Failed to fetch problem metadata from LeetCode: HTTP \{resp.code}")
+  }
+  let resp_json = body.json()
+  guard resp_json
+    is { "data": { "question": { "metaData": String(meta_str), .. }, .. }, .. } else {
+    fail("Unexpected GraphQL response for problem '\{title_slug}'")
+  }
+  let metadata = @json.parse(meta_str)
+  guard metadata
+    is {
+      "name": String(fn_name),
+      "params": Array(params),
+      "return": { "type": String(return_type), .. },
+      ..
+    } else {
+    fail("Unexpected metaData JSON for problem '\{title_slug}'")
+  }
+  let name = camel_to_snake(fn_name)
+  let param_parts : Array[String] = []
+  for param in params {
+    guard param is { "name": String(p_name), "type": String(p_type), .. } else {
+      fail("Invalid parameter entry in metaData")
+    }
+    param_parts.push("\{p_name}: \{parse_type(p_type)}")
+  }
+  let params_str = param_parts.join(", ")
+  "fn \{name}(\{params_str}) -> \{parse_type(return_type)}"
+}
+
+///|
+fn create_suggested_approach(function_signature : String) -> String {
+  let sig = if function_signature.strip_suffix("{") is Some(rest) {
+    rest.trim().to_owned()
+  } else {
+    function_signature
+  }
+  "```mbt nocheck\npub \{sig} {\n  ...\n}\n```"
+}
+
+///|
+fn extract_solution_code(solve_content : String) -> String {
+  let lines : Array[String] = []
+  for line_view in solve_content.trim().split("\n") {
+    if line_view.trim().has_prefix("///") {
+      continue
+    }
+    let line = if line_view.strip_prefix("fn ") is Some(rest) {
+      "pub fn " + rest.to_owned()
+    } else {
+      line_view.to_owned()
+    }
+    lines.push(line)
+  }
+  lines.join("\n")
+}
+
+///|
+fn extract_tests(test_content : String) -> String {
+  let lines : Array[String] = []
+  for line_view in test_content.trim().split("\n") {
+    if line_view.trim().has_prefix("///") {
+      continue
+    }
+    lines.push(
+      line_view.to_owned().replace_all(old="assert_eq!", new="assert_eq"),
+    )
+  }
+  lines.join("\n")
+}
+
+///|
+fn strip_trailing_slashes(p : String) -> String {
+  let mut cur : StringView = p
+  while cur.length() > 1 && cur.has_suffix("/") {
+    cur = cur.clamped_view(start=0, end=cur.length() - 1)
+  }
+  cur.to_owned()
+}
+
+///|
+async fn merge_files(directory_path : String) -> String? {
+  let dir_str = strip_trailing_slashes(directory_path)
+  if !@fs.exists(dir_str) {
+    println(
+      "Error: Directory \{directory_path} does not exist or is not a directory",
+    )
+    return None
+  }
+  let is_dir = (@fs.kind(dir_str) is Directory) catch { _ => false }
+  if !is_dir {
+    println(
+      "Error: Directory \{directory_path} does not exist or is not a directory",
+    )
+    return None
+  }
+  let dir_path = @path.Path(dir_str)
+  let base_name = dir_path.basename().to_owned()
+  guard parse_problem_dir_name(base_name) is Some((_, problem_slug)) else {
+    println(
+      "Error: Directory name '\{base_name}' does not match expected pattern NNNN-slug",
+    )
+    return None
+  }
+  let metadata_file = (dir_path / @path.Path("metadata.json")).to_string()
+  if !@fs.exists(metadata_file) {
+    println("Error: metadata.json not found in \{directory_path}")
+    return None
+  }
+  let metadata_json = @json.parse(@fs.read_text(metadata_file))
+  let difficulty = match metadata_json {
+    { "difficulty": String(d), .. } => d
+    _ => "Unknown"
+  }
+  let problem_file = (dir_path / @path.Path("problem.md")).to_string()
+  if !@fs.exists(problem_file) {
+    println("Error: problem.md not found in \{directory_path}")
+    return None
+  }
+  let problem_content = @fs.read_text(problem_file).trim().to_owned()
+  let solve_file = (dir_path / @path.Path("solve.mbt")).to_string()
+  if !@fs.exists(solve_file) {
+    println("Error: solve.mbt not found in \{directory_path}")
+    return None
+  }
+  let solve_content = @fs.read_text(solve_file).trim().to_owned()
+  let test_file = (dir_path / @path.Path("solve_wbtest.mbt")).to_string()
+  if !@fs.exists(test_file) {
+    println("Error: solve_wbtest.mbt not found in \{directory_path}")
+    return None
+  }
+  let test_content = @fs.read_text(test_file).trim().to_owned()
+  let function_signature = extract_function_signature(problem_slug)
+  let output_content =
+    $|---
+    $|difficulty: \{difficulty}
+    $|verified: true
+    $|---
+    $|
+    $|\{problem_content}
+    $|
+    $|## Suggested Approach
+    $|
+    $|\{create_suggested_approach(function_signature)}
+    $|
+    $|## Solution
+    $|
+    $|```mbt
+    $|\{extract_solution_code(solve_content)}
+    $|```
+    $|
+    $|## Tests
+    $|
+    $|```moonbit
+    $|\{extract_tests(test_content)}
+    $|```
+    $|
+  let parent = dir_path.dirname()
+  let out_name = @path.Path("\{base_name}.mbt.md")
+  let output_file = if parent.to_string() == "." && !dir_str.has_prefix("./") {
+    out_name.to_string()
+  } else {
+    (parent / out_name).to_string()
+  }
+  @fs.write_text(output_file, output_content, create_mode=CreateOrTruncate)
+  println("Successfully created \{output_file}")
+  Some(output_file)
+}
+
+///|
+fn main {
+  let cmd = @argparse.Command(
+    "merge.mbtx",
+    about="Merge problem files into a single .mbt.md file.\n\nExample: moon run tools/merge.mbtx -- ./src/0003-longest-substring-without-repeating-characters",
+    flags=[
+      @argparse.FlagArg(
+        "verify",
+        long="verify",
+        about="Run verification after successful merge",
+      ),
+      @argparse.FlagArg(
+        "commit",
+        long="commit",
+        about="Run `git commit` after successful verification",
+      ),
+    ],
+    positionals=[
+      @argparse.PositionArg(
+        "directory",
+        about="Directory containing the problem files",
+        num_args=@argparse.ValueRange::single(),
+      ),
+    ],
+  )
+  let matches = match cmd.parse_outcome(argv=@env.args()[1:]) {
+    Parsed(m) => m
+    Help(text) => {
+      println(text)
+      return
+    }
+    Version(text) => {
+      println(text)
+      return
+    }
+    Failed(err) => {
+      eprintln(err.to_string())
+      @env.exit(1)
+    }
+  }
+  let old_dir = match matches.values.get("directory") {
+    Some([d, ..]) => d
+    _ => {
+      eprintln("Error: missing required directory argument")
+      @env.exit(1)
+    }
+  }
+  let do_verify = matches.flags.get("verify").unwrap_or(false)
+  let do_commit = matches.flags.get("commit").unwrap_or(false)
+  let output_file = match merge_files(old_dir) {
+    Some(f) => f
+    None => @env.exit(1)
+  }
+  if do_verify {
+    let verify_script = "./tools/verify.mbtx"
+    if !@fs.exists(verify_script) {
+      println("Error: \{verify_script} not found")
+      @env.exit(1)
+    }
+    let verify_args = ["run", verify_script, "--", "--md", output_file]
+    let verify_cmd = verify_args.join(" ")
+    println("Running verification: moon \{verify_cmd}")
+    let res = @process.run(
+      "moon",
+      verify_args,
+      stdin=Inherit,
+      stdout=Inherit,
+      stderr=Inherit,
+      accepted_exit_code=_ => true,
+    )
+    if res.exit_code != 0 {
+      println("Verification failed with exit code \{res.exit_code}")
+      @env.exit(1)
+    }
+    println("Verification completed successfully")
+  }
+  println("Removing original directory `\{old_dir}`")
+  @fs.remove(old_dir, recursive=true)
+  if do_commit {
+    let base = @path.Path(output_file).basename().to_owned()
+    let problem_num = match base.split_once("-") {
+      Some((num, _)) => num.to_owned()
+      None => base
+    }
+    let removed_dir = match output_file.strip_suffix(".mbt.md") {
+      Some(s) => s.to_owned()
+      None => output_file
+    }
+    let add_res = @process.run(
+      "git",
+      ["add", removed_dir, output_file],
+      stdin=Inherit,
+      stdout=Inherit,
+      stderr=Inherit,
+      accepted_exit_code=_ => true,
+    )
+    if add_res.exit_code != 0 {
+      println("Commit failed with exit code \{add_res.exit_code}")
+      @env.exit(1)
+    }
+    let commit_msg = "Convert \{problem_num} to `.mbt.md`"
+    println("Committing changes: git commit -m \{commit_msg}")
+    let commit_res = @process.run(
+      "git",
+      ["commit", "-m", commit_msg],
+      stdin=Inherit,
+      stdout=Inherit,
+      stderr=Inherit,
+      accepted_exit_code=_ => true,
+    )
+    if commit_res.exit_code != 0 {
+      println("Commit failed with exit code \{commit_res.exit_code}")
+      @env.exit(1)
+    }
+    println("Changes committed successfully")
+  }
+}

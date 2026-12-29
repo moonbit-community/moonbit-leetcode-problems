@@ -1,0 +1,746 @@
+----
+import {
+  "moonbitlang/core/argparse",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+// Usage:
+//   moon run tools/verify.mbtx -- --cookies cookies.json --solution solution.js <PROBLEM_NUMBER>
+//   moon run tools/verify.mbtx -- --cookies cookies.json --solution <SOLUTION_STRING> <PROBLEM_NUMBER>
+//   moon run tools/verify.mbtx -- --md <MBT_MD>
+//
+// You can use Chromium browser to log into https://leetcode.com/problems
+// and then use https://chromewebstore.google.com/detail/ojfebgpkimhlhcblbalbfjblapadhbol
+// to export the required `cookies.json` as a string.
+//
+// Please note that:
+//   1. `--cookies` defaults to `tools/cookies.json` (or `cookies.json` if present);
+//   2. `cookies.json` must have a valid "csrftoken" entry.
+//
+// The --md flag accepts .mbt.md files and extracts MoonBit code from the Solution section,
+// then converts it to JavaScript using the MoonBit compiler. When using --md, the problem
+// number and slug are automatically extracted from the filename (e.g., 0001-two-sum.mbt.md).
+
+///|
+priv struct LeetCodeSubmitter {
+  base_url : String
+  graphql_url : String
+  cookies : Map[String, String]
+  default_headers : Map[@http.CaseInsensitiveString, String]
+}
+
+///|
+async fn LeetCodeSubmitter::new(cookies_file : String?) -> LeetCodeSubmitter {
+  let base_url = "https://leetcode.com"
+  let default_headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (
+      @http.CaseInsensitiveString("User-Agent"),
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    ),
+    (@http.CaseInsensitiveString("Accept"), "application/json"),
+    (@http.CaseInsensitiveString("Content-Type"), "application/json"),
+    (@http.CaseInsensitiveString("Referer"), base_url),
+    (@http.CaseInsensitiveString("Origin"), base_url),
+  ])
+  let submitter = LeetCodeSubmitter::{
+    base_url,
+    graphql_url: "\{base_url}/graphql",
+    cookies: Map([]),
+    default_headers,
+  }
+  if cookies_file is Some(path) && @fs.exists(path) {
+    submitter.load_cookies(path)
+  }
+  submitter
+}
+
+///|
+async fn LeetCodeSubmitter::load_cookies(
+  self : LeetCodeSubmitter,
+  cookies_file : String,
+) -> Unit {
+  try {
+    let cookies_data = @json.parse(@fs.read_text(cookies_file))
+    match cookies_data {
+      Array(items) =>
+        for item in items {
+          match item {
+            { "name": String(name), "value": String(value), .. } => {
+              let domain = match item {
+                { "domain": String(d), .. } => d
+                _ => ""
+              }
+              if domain.has_suffix("leetcode.com") {
+                self.cookies[name] = value
+              }
+            }
+            _ => ()
+          }
+        }
+      Object(entries) =>
+        for name, val in entries {
+          if val is String(value) {
+            self.cookies[name] = value
+          }
+        }
+      _ => ()
+    }
+    println("Loaded cookies from \{cookies_file}")
+  } catch {
+    e => println("Warning: Could not load cookies from \{cookies_file}: \{e}")
+  }
+}
+
+///|
+fn LeetCodeSubmitter::cookie_header(self : LeetCodeSubmitter) -> String? {
+  if self.cookies.is_empty() {
+    return None
+  }
+  let parts : Array[String] = []
+  for name, value in self.cookies {
+    parts.push("\{name}=\{value}")
+  }
+  Some(parts.join("; "))
+}
+
+///|
+async fn LeetCodeSubmitter::make_request(
+  self : LeetCodeSubmitter,
+  url : String,
+  data? : Json,
+  headers? : Map[@http.CaseInsensitiveString, String],
+) -> (Int32, String) {
+  try {
+    let req_headers : Map[@http.CaseInsensitiveString, String] = Map([])
+    for k, v in self.default_headers {
+      req_headers[k] = v
+    }
+    if self.cookie_header() is Some(cookie_str) {
+      req_headers[@http.CaseInsensitiveString("Cookie")] = cookie_str
+    }
+    if headers is Some(extra) {
+      for k, v in extra {
+        req_headers[k] = v
+      }
+    }
+    let (resp, body) = @async.with_timeout(30_000, () => {
+      match data {
+        Some(payload) => @http.post_json(url, payload, headers=req_headers)
+        None => @http.get(url, headers=req_headers)
+      }
+    })
+    for cookie in resp.cookies {
+      self.cookies[cookie.name] = cookie.value
+    }
+    (resp.code, body.text())
+  } catch {
+    e => (0, e.to_string())
+  }
+}
+
+///|
+fn LeetCodeSubmitter::get_csrf_token(self : LeetCodeSubmitter) -> String? {
+  match self.cookies.get("csrftoken") {
+    Some(token) => {
+      self.default_headers[@http.CaseInsensitiveString("X-CSRFToken")] = token
+      Some(token)
+    }
+    None => None
+  }
+}
+
+///|
+async fn LeetCodeSubmitter::get_problem_info(
+  self : LeetCodeSubmitter,
+  problem_slug : String,
+) -> Json? {
+  let query =
+    #|
+    #|        query questionData($titleSlug: String!) {
+    #|            question(titleSlug: $titleSlug) {
+    #|                questionId
+    #|                title
+    #|                difficulty
+    #|            }
+    #|        }
+    #|        
+  let data : Json = {
+    "query": query,
+    "variables": { "titleSlug": problem_slug },
+  }
+  try {
+    let (status, response) = self.make_request(self.graphql_url, data~)
+    if status == 200 {
+      let result = @json.parse(response)
+      match result {
+        { "data": { "question": Object(_) as question, .. }, .. } =>
+          Some(question)
+        _ => None
+      }
+    } else {
+      println("Error getting problem info: HTTP \{status}")
+      None
+    }
+  } catch {
+    e => {
+      println("Error getting problem info: \{e}")
+      None
+    }
+  }
+}
+
+///|
+fn json_id_to_string(v : Json) -> String? {
+  match v {
+    String(s) => Some(s)
+    Number(_, repr=Some(r)) => Some(r)
+    Number(n, repr=None) => Some(n.to_int64().to_string())
+    _ => None
+  }
+}
+
+///|
+async fn LeetCodeSubmitter::check_submission_status(
+  self : LeetCodeSubmitter,
+  submission_id : String,
+  max_attempts~ : Int32 = 30,
+) -> Json {
+  let check_url = "\{self.base_url}/submissions/detail/\{submission_id}/check/"
+  for attempt = 0; attempt < max_attempts; attempt = attempt + 1 {
+    try {
+      let (status, response) = self.make_request(check_url)
+      if status == 200 {
+        let result = @json.parse(response)
+        let state = match result {
+          { "state": String(s), .. } => s
+          _ => ""
+        }
+        if state == "SUCCESS" {
+          let status_display = match result {
+            { "status_msg": String(s), .. } => s
+            _ => "Unknown"
+          }
+          let runtime = match result {
+            { "status_runtime": String(s), .. } => s
+            _ => "N/A"
+          }
+          let memory = match result {
+            { "status_memory": String(s), .. } => s
+            _ => "N/A"
+          }
+          println("Submission completed!")
+          println("Status: \{status_display}")
+          println("Runtime: \{runtime}")
+          println("Memory: \{memory}")
+          return {
+            "success": status_display == "Accepted",
+            "status": status_display,
+            "runtime": runtime,
+            "memory": memory,
+            "full_result": result,
+          }
+        } else if state == "PENDING" || state == "STARTED" {
+          println(
+            "Checking submission status... (attempt \{attempt + 1}/\{max_attempts})",
+          )
+          @async.sleep(2000)
+          continue
+        } else {
+          return {
+            "success": false,
+            "error": "Unexpected state: \{state}",
+            "result": result,
+          }
+        }
+      } else {
+        println("Error checking status: HTTP \{status}")
+        @async.sleep(2000)
+      }
+    } catch {
+      e => {
+        println("Error checking submission status: \{e}")
+        @async.sleep(2000)
+      }
+    }
+  }
+  { "success": false, "error": "Timeout waiting for submission result" }
+}
+
+///|
+async fn LeetCodeSubmitter::submit_solution(
+  self : LeetCodeSubmitter,
+  problem_slug : String,
+  solution_code : String,
+  language~ : String = "javascript",
+) -> Json {
+  if self.get_csrf_token() is None {
+    return {
+      "success": false,
+      "error": "Could not get CSRF token, is `--cookies` assigned a valid `cookies.json`?",
+    }
+  }
+  let problem_info = match self.get_problem_info(problem_slug) {
+    Some(info) => info
+    None =>
+      return {
+        "success": false,
+        "error": "Could not find problem: \{problem_slug}",
+      }
+  }
+  let question_id = match problem_info {
+    { "questionId": id, .. } => id
+    _ =>
+      return {
+        "success": false,
+        "error": "Missing questionId for problem: \{problem_slug}",
+      }
+  }
+  let submit_url = "\{self.base_url}/problems/\{problem_slug}/submit/"
+  let payload : Json = {
+    "lang": language,
+    "question_id": question_id,
+    "typed_code": solution_code,
+  }
+  try {
+    let (status, response) = self.make_request(submit_url, data=payload)
+    if status == 200 {
+      let result = @json.parse(response)
+      match result {
+        { "submission_id": sub_id_json, .. } =>
+          match json_id_to_string(sub_id_json) {
+            Some(submission_id) => {
+              println(
+                "Solution submitted successfully! Submission ID: \{submission_id}",
+              )
+              self.check_submission_status(submission_id)
+            }
+            None =>
+              {
+                "success": false,
+                "error": "No submission ID returned",
+                "response": result,
+              }
+          }
+        _ =>
+          {
+            "success": false,
+            "error": "No submission ID returned",
+            "response": result,
+          }
+      }
+    } else {
+      { "success": false, "error": "HTTP \{status}", "response": response }
+    }
+  } catch {
+    e => { "success": false, "error": e.to_string() }
+  }
+}
+
+///|
+fn pad4(n : Int32) -> String {
+  let s = n.to_string()
+  if s.length() >= 4 {
+    s
+  } else {
+    let out = StringBuilder()
+    for _i = 0; _i < 4 - s.length(); _i = _i + 1 {
+      out.write_char('0')
+    }
+    out.write_string(s)
+    out.to_string()
+  }
+}
+
+///|
+async fn number_to_slug(problem_number : Int32) -> String? {
+  if !@fs.exists("src") {
+    return Some("problem-\{problem_number}")
+  }
+  let prefix = "\{pad4(problem_number)}-"
+  let entries = @fs.readdir("src", sort=true)
+  for entry in entries {
+    if entry.has_prefix(prefix) {
+      let name = match entry.strip_suffix(".mbt.md") {
+        Some(stripped) => stripped.to_owned()
+        None => entry
+      }
+      let slug = match name.split_once("-") {
+        Some((_, rest)) => rest.to_owned()
+        None => name
+      }
+      return Some(slug)
+    }
+  }
+  None
+}
+
+///|
+fn camel_to_snake(camel : String) -> String {
+  let chars = camel.to_array()
+  let out = StringBuilder()
+  for i = 0; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if i > 0 && c.is_ascii_uppercase() {
+      let prev = chars[i - 1]
+      let prev_lower = prev.is_ascii_lowercase()
+      let acronym_boundary = prev.is_ascii_uppercase() &&
+        i + 1 < chars.length() &&
+        chars[i + 1].is_ascii_lowercase()
+      if prev_lower || acronym_boundary {
+        out.write_char('_')
+      }
+    }
+    out.write_char(c.to_ascii_lowercase())
+  }
+  out.to_string()
+}
+
+///|
+async fn fn_name_camel(title_slug : String) -> String {
+  let url = "https://leetcode.cn/graphql/"
+  let query =
+    #|
+    #|    query questionDetail($titleSlug: String!) {
+    #|        question(titleSlug: $titleSlug) {
+    #|            titleSlug questionId questionFrontendId metaData
+    #|        }
+    #|    }
+    #|    
+  let data : Json = {
+    "operationName": "questionDetail",
+    "query": query,
+    "variables": { "titleSlug": title_slug },
+  }
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([
+    (@http.CaseInsensitiveString("Content-Type"), "application/json"),
+    (@http.CaseInsensitiveString("User-Agent"), "Mozilla/5.0"),
+  ])
+  let (resp, body) = @http.post_json(url, data, headers~)
+  guard resp.code == 200 else {
+    fail("Failed to fetch problem metadata from LeetCode: HTTP \{resp.code}")
+  }
+  let resp_json = body.json()
+  guard resp_json
+    is { "data": { "question": { "metaData": String(meta_str), .. }, .. }, .. } else {
+    fail("Unexpected GraphQL response for problem '\{title_slug}'")
+  }
+  let metadata = @json.parse(meta_str)
+  guard metadata is { "name": String(name), .. } else {
+    fail("Missing function name in metaData for '\{title_slug}'")
+  }
+  name
+}
+
+///|
+async fn compile_mbt_to_js(
+  src_txt : String,
+  camel_exports : Array[String],
+) -> String {
+  let tmp_dir = @fs.tmpdir(prefix="leetcode-verify-")
+  defer @fs.remove(tmp_dir, recursive=true, allow_missing=true)
+  let export_items : Array[String] = []
+  for camel in camel_exports {
+    export_items.push(Json(camel_to_snake(camel)).stringify())
+  }
+  let moon_pkg =
+    $|options(
+    $|  link: {
+    $|    "js": {
+    $|      "format": "cjs",
+    $|      "exports": [\{export_items.join(", ")}],
+    $|    },
+    $|  },
+    $|)
+    $|
+  let moon_mod =
+    #|name = "dummy/index"
+    #|version = "0.1.0"
+    #|
+  @fs.write_text("\{tmp_dir}/moon.pkg", moon_pkg, create_mode=CreateOrTruncate)
+  @fs.write_text("\{tmp_dir}/moon.mod", moon_mod, create_mode=CreateOrTruncate)
+  @fs.write_text("\{tmp_dir}/main.mbt", src_txt, create_mode=CreateOrTruncate)
+  let _ = @process.run(
+    "moon",
+    ["build", "--target=js", "--release"],
+    cwd=tmp_dir,
+    stdin=Inherit,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  let build_js = "\{tmp_dir}/_build/js/release/build/index.js"
+  let legacy_js = "\{tmp_dir}/target/js/release/build/index.js"
+  let js_file = if @fs.exists(build_js) { build_js } else { legacy_js }
+  let mut res = @fs.read_text(js_file)
+  for camel in camel_exports {
+    let snake = camel_to_snake(camel)
+    res = res.replace_all(old="exports.\{snake}", new="const \{camel}")
+  }
+  res
+}
+
+///|
+fn parse_problem_stem(stem : StringView) -> (Int32, String)? {
+  let chars = stem.to_array()
+  if chars.length() < 6 {
+    return None
+  }
+  for i = 0; i < 4; i = i + 1 {
+    if !chars[i].is_ascii_digit() {
+      return None
+    }
+  }
+  if chars[4] != '-' {
+    return None
+  }
+  let num_str = stem.clamped_view(start=0, end=4)
+  let slug = stem.clamped_view(start=5).to_owned()
+  if slug.is_empty() {
+    return None
+  }
+  let num = @string.parse_int(num_str) catch { _ => return None }
+  Some((num, slug))
+}
+
+///|
+async fn parse_moonbit_from_markdown(md_file : String) -> String? {
+  try {
+    let content = @fs.read_text(md_file)
+    let lines = content.split("\n").collect()
+    let mut solution_idx : Int32? = None
+    for i = 0; i < lines.length(); i = i + 1 {
+      let line = lines[i].trim_end()
+      if line == "## Solution" {
+        solution_idx = Some(i)
+        break
+      }
+    }
+    guard solution_idx is Some(start_idx) else {
+      println("Error: No '## Solution' section found in markdown file")
+      return None
+    }
+    let mut end_idx = lines.length()
+    for i = start_idx + 1; i < lines.length(); i = i + 1 {
+      if lines[i].has_prefix("## ") {
+        end_idx = i
+        break
+      }
+    }
+    let code_blocks : Array[String] = []
+    let mut in_block = false
+    let mut current_lines : Array[String] = []
+    for i = start_idx + 1; i < end_idx; i = i + 1 {
+      let line = lines[i]
+      let trimmed_end = line.trim_end()
+      if !in_block {
+        if trimmed_end == "```mbt" || trimmed_end == "```moonbit" {
+          in_block = true
+          current_lines = []
+        }
+      } else if trimmed_end == "```" {
+        code_blocks.push(current_lines.join("\n").trim().to_owned())
+        in_block = false
+      } else {
+        current_lines.push(line.to_owned())
+      }
+    }
+    if code_blocks.is_empty() {
+      println("Error: No MoonBit code block found in Solution section")
+      println("Expected code block with 'mbt' or 'moonbit' language tag")
+      return None
+    }
+    if code_blocks.length() > 1 {
+      println(
+        "Warning: Multiple MoonBit code blocks found, using the first one",
+      )
+    }
+    Some(code_blocks[0])
+  } catch {
+    e => {
+      println("Error parsing markdown file: \{e}")
+      None
+    }
+  }
+}
+
+///|
+async fn is_regular_file(path : String) -> Bool {
+  if !@fs.exists(path) {
+    return false
+  }
+  (@fs.kind(path) is Regular) catch {
+    _ => false
+  }
+}
+
+///|
+async fn default_cookies_path() -> String {
+  if @fs.exists("tools/cookies.json") {
+    "tools/cookies.json"
+  } else if @fs.exists("cookies.json") {
+    "cookies.json"
+  } else {
+    "tools/cookies.json"
+  }
+}
+
+///|
+fn main {
+  let cmd = @argparse.Command(
+    "verify.mbtx",
+    about="Submit JavaScript solutions to LeetCode",
+    options=[
+      @argparse.OptionArg(
+        "solution",
+        short='s',
+        long="solution",
+        about="JavaScript solution code (or file path)",
+      ),
+      @argparse.OptionArg(
+        "md",
+        long="md",
+        about="Path to .mbt.md file containing MoonBit solution",
+      ),
+      @argparse.OptionArg(
+        "cookies",
+        short='c',
+        long="cookies",
+        about="Path to cookies JSON file (default: tools/cookies.json)",
+      ),
+      @argparse.OptionArg(
+        "language",
+        short='l',
+        long="language",
+        default_values=["javascript"],
+        about="Programming language (default: javascript)",
+      ),
+    ],
+    positionals=[
+      @argparse.PositionArg(
+        "problem_number",
+        about="LeetCode problem number (optional when using --md)",
+        num_args=@argparse.ValueRange(lower=0, upper=1),
+      ),
+    ],
+  )
+  let matches = match cmd.parse_outcome(argv=@env.args()[1:]) {
+    Parsed(m) => m
+    Help(text) => {
+      println(text)
+      return
+    }
+    Version(text) => {
+      println(text)
+      return
+    }
+    Failed(err) => {
+      eprintln(err.to_string())
+      @env.exit(1)
+    }
+  }
+  let mut problem_number : Int32? = match matches.values.get("problem_number") {
+    Some([s, ..]) => {
+      let n = @string.parse_int(s) catch {
+        _ => {
+          eprintln("Error: invalid problem number: \{s}")
+          @env.exit(1)
+        }
+      }
+      Some(n)
+    }
+    _ => None
+  }
+  let md_arg : String? = match matches.values.get("md") {
+    Some([m, ..]) => Some(m)
+    _ => None
+  }
+  let solution_arg : String? = match matches.values.get("solution") {
+    Some([s, ..]) => Some(s)
+    _ => None
+  }
+  let cookies_path : String = match matches.values.get("cookies") {
+    Some([c, ..]) => c
+    _ => default_cookies_path()
+  }
+  let language : String = match matches.values.get("language") {
+    Some([l, ..]) => l
+    _ => "javascript"
+  }
+  let mut problem_slug : String? = None
+  if md_arg is Some(md_file) {
+    if !is_regular_file(md_file) {
+      println("Error: Markdown file not found: \{md_file}")
+      @env.exit(1)
+    }
+    let file_name = @path.Path(md_file).basename().to_owned()
+    let base_name = match file_name.strip_suffix(".mbt.md") {
+      Some(stripped) => stripped.to_owned()
+      None => file_name
+    }
+    if parse_problem_stem(base_name) is Some((num, slug)) {
+      problem_number = Some(num)
+      problem_slug = Some(slug)
+    }
+  }
+  if problem_slug is None {
+    if problem_number is Some(num) {
+      problem_slug = number_to_slug(num)
+    }
+  }
+  guard problem_slug is Some(slug) else {
+    let num_str = match problem_number {
+      Some(n) => n.to_string()
+      None => "None"
+    }
+    println("Error: unknown slug for problem #\{num_str}")
+    println("Hint: Does the problem exist in `src`?")
+    @env.exit(1)
+  }
+  let mut solution_code : String? = None
+  if md_arg is Some(md_file) {
+    guard parse_moonbit_from_markdown(md_file) is Some(mbt_code) else {
+      println("Error: Could not extract MoonBit code from markdown file")
+      @env.exit(1)
+    }
+    println(
+      "Converting MoonBit code to JavaScript for problem slug `\{slug}`...",
+    )
+    errdefer println(":: Error converting MoonBit to JavaScript")
+    let camel = fn_name_camel(slug)
+    solution_code = Some(compile_mbt_to_js(mbt_code, [camel]))
+    println(":: MoonBit to JavaScript conversion successful")
+  } else if solution_arg is Some(sol) {
+    if is_regular_file(sol) {
+      solution_code = Some(@fs.read_text(sol))
+    } else {
+      solution_code = Some(sol)
+    }
+  }
+  guard solution_code is Some(code) && !code.is_empty() else {
+    println("Error: No solution code provided. Use --solution or --md flag.")
+    @env.exit(1)
+  }
+  let submitter = LeetCodeSubmitter::new(Some(cookies_path))
+  let num_label = match problem_number {
+    Some(n) => n.to_string()
+    None => "None"
+  }
+  println("Submitting solution for problem \{num_label} (\{slug})...")
+  println("Language: \{language}")
+  println("Solution length: \{code.length()} characters")
+  let result = submitter.submit_solution(slug, code, language~)
+  match result {
+    { "success": True, .. } => println(":: Submission successful!")
+    _ => {
+      println(":: Submission failed: \{result.stringify()}")
+      @env.exit(1)
+    }
+  }
+}
